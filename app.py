@@ -1,3 +1,4 @@
+
 import json
 import os
 from datetime import datetime
@@ -5,10 +6,9 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-from dotenv import load_dotenv
-from openai import OpenAI
+from google import genai
+from google.genai import types
 
-load_dotenv()
 BASE_DIR = Path(__file__).parent
 DATA_DIR = BASE_DIR / "data"
 DEADLINES_FILE = DATA_DIR / "deadlines.csv"
@@ -18,139 +18,129 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 st.set_page_config(page_title="StudySprint AI Planner", page_icon="📚", layout="wide")
 st.title("📚 StudySprint — AI Study Planner")
-st.caption("A small AI agent that turns student deadlines and available time into a practical weekly plan.")
+st.caption("An AI agent that creates a practical weekly study plan.")
 
-with st.sidebar:
-    st.header("LLM configuration")
-    provider = st.selectbox("Provider", ["Groq", "OpenAI"])
-    api_key = st.text_input("API key", value=os.getenv("GROQ_API_KEY", "") if provider == "Groq" else os.getenv("OPENAI_API_KEY", ""), type="password")
-    model = st.text_input("Model", value=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile") if provider == "Groq" else os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
-    st.caption("Keys are read from your local .env file or entered here for this session. Never commit a real key.")
+# Gemini configuration
+api_key = st.secrets.get("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY", ""))
+model = st.secrets.get("GEMINI_MODEL", "gemini-2.5-flash")
 
-if provider == "Groq":
-    base_url = "https://api.groq.com/openai/v1"
-else:
-    base_url = None
+if not api_key:
+    st.error("Gemini API key is missing. Add GEMINI_API_KEY in Streamlit Secrets.")
+    st.stop()
+
+client = genai.Client(api_key=api_key)
+
+# Check CSV files
+if not DEADLINES_FILE.exists() or not AVAILABILITY_FILE.exists():
+    st.error("CSV files not found. Please upload deadlines.csv and availability.csv inside the data folder.")
+    st.stop()
 
 col1, col2 = st.columns(2)
+
 with col1:
     st.subheader("1. Student deadlines")
     st.dataframe(pd.read_csv(DEADLINES_FILE), use_container_width=True, hide_index=True)
+
 with col2:
     st.subheader("2. Available study time")
     st.dataframe(pd.read_csv(AVAILABILITY_FILE), use_container_width=True, hide_index=True)
 
-task = st.text_area("What should the agent plan?", "Create a realistic study plan for my upcoming deadlines. Prioritize urgent tasks and avoid overloading any day.", height=90)
+task = st.text_area(
+    "What should the agent plan?",
+    "Create a realistic study plan for my upcoming deadlines. Prioritize urgent tasks and avoid overloading any day."
+)
+
 run = st.button("Run StudySprint agent", type="primary", use_container_width=True)
 
 def read_deadlines():
-    """Tool 1: Read assignment/exam deadlines from the CSV file."""
-    df = pd.read_csv(DEADLINES_FILE)
-    return df.to_dict(orient="records")
+    return pd.read_csv(DEADLINES_FILE).to_dict(orient="records")
 
 def check_free_time():
-    """Tool 2: Read the student's available study hours for each day."""
-    df = pd.read_csv(AVAILABILITY_FILE)
-    return df.to_dict(orient="records")
+    return pd.read_csv(AVAILABILITY_FILE).to_dict(orient="records")
 
 def save_weekly_plan(plan_text):
-    """Tool 3: Save the proposed plan after explicit human approval."""
     filename = OUTPUT_DIR / f"weekly_plan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
     filename.write_text(plan_text, encoding="utf-8")
     return {"saved_to": str(filename.relative_to(BASE_DIR))}
 
 TOOLS = {
     "read_deadlines": read_deadlines,
-    "check_free_time": check_free_time,
+    "check_free_time": check_free_time
 }
 
-SYSTEM_PROMPT = """You are StudySprint, a careful study-planning agent.
-You must work using the tools and the think-act-observe loop.
-At each turn return ONLY valid JSON with this exact shape:
-{"thought":"brief explanation of next step","action":"read_deadlines | check_free_time | finish","arguments":{},"final_answer":""}
-Call read_deadlines and check_free_time before finishing. Use realistic hours and respect the available hours.
-Do not claim that a plan has been saved. Saving is a separate human-approved action.
-When finished, action must be finish and final_answer must contain a clear weekly plan in Markdown.
-Never invent deadlines or availability. If the data is insufficient, state the limitation.
+SYSTEM_PROMPT = """
+You are StudySprint, an AI study planning agent.
+You must use the available tools to read deadlines and free time before making a plan.
+You control the agent through JSON decisions.
+Return ONLY JSON with this structure:
+{"thought":"short reasoning","action":"read_deadlines or check_free_time or finish","input":{},"final_answer":""}
+Use one tool at a time. When both tools have been used, finish with a practical weekly plan.
+Never invent deadlines or availability.
 """
 
-def call_llm(client, messages):
-    response = client.chat.completions.create(
+def ask_gemini(messages):
+    response = client.models.generate_content(
         model=model,
-        messages=messages,
-        temperature=0.2,
-        response_format={"type": "json_object"},
+        contents=json.dumps(messages),
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.2,
+            response_mime_type="application/json"
+        )
     )
-    return json.loads(response.choices[0].message.content)
+    return json.loads(response.text)
 
 def run_agent(user_task):
-    if not api_key:
-        st.error("No API key found. Add GROQ_API_KEY to .env or enter it in the sidebar.")
-        return None
-    client = OpenAI(api_key=api_key, base_url=base_url)
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_task},
-    ]
-    logs = []
-    final_plan = None
+    messages = [{"role": "user", "content": user_task}]
+    observations = []
     max_steps = 6
 
-    for step in range(1, max_steps + 1):
-        st.markdown(f"**Step {step}/{max_steps} — THINK**")
-        try:
-            decision = call_llm(client, messages)
-        except Exception as exc:
-            st.error(f"LLM request failed: {exc}")
-            return None
+    for step in range(max_steps):
+        decision = ask_gemini(messages)
 
-        thought = str(decision.get("thought", "No explanation provided."))
-        action = decision.get("action", "")
-        args = decision.get("arguments", {}) or {}
-        st.write("Agent thought:", thought)
-        st.write("Chosen action:", action)
+        st.markdown(f"### Step {step + 1}")
+        st.write("**THOUGHT:**", decision.get("thought", ""))
+
+        action = decision.get("action", "finish")
 
         if action == "finish":
-            final_plan = str(decision.get("final_answer", "")).strip()
-            logs.append({"step": step, "thought": thought, "action": action, "observation": "Agent produced a plan."})
-            break
-        elif action in TOOLS:
-            st.markdown("**ACT**")
-            try:
-                observation = TOOLS[action]()
-            except Exception as exc:
-                observation = {"error": str(exc)}
-            st.markdown("**OBSERVE**")
-            st.write(observation)
-            logs.append({"step": step, "thought": thought, "action": action, "observation": observation})
-            messages.append({"role": "assistant", "content": json.dumps(decision)})
-            messages.append({"role": "user", "content": f"Tool result for {action}: {json.dumps(observation)}. Continue the loop."})
-        else:
-            st.warning("Agent selected an invalid action. Stopping safely.")
-            logs.append({"step": step, "thought": thought, "action": action, "observation": "Invalid action; stopped."})
-            break
-    else:
-        st.warning(f"Step limit ({max_steps}) reached. The agent stopped to prevent an endless loop.")
+            answer = decision.get("final_answer", "No plan was generated.")
+            st.success("Agent completed its task.")
+            st.markdown(answer)
+            return answer
 
-    st.session_state["agent_logs"] = logs
-    return final_plan
+        if action not in TOOLS:
+            st.error("Agent selected an unknown tool.")
+            break
+
+        st.write("**ACTION:**", action)
+        result = TOOLS[action]()
+        st.write("**OBSERVATION:**", result)
+
+        observations.append({"tool": action, "result": result})
+        messages.append({
+            "role": "user",
+            "content": f"Tool observation: {json.dumps(result)}. Choose the next action or finish."
+        })
+
+    st.warning("Agent reached its step limit.")
+    return None
 
 if run:
-    st.session_state.pop("proposed_plan", None)
-    with st.spinner("Agent is thinking and using its tools..."):
+    try:
         plan = run_agent(task)
-    if plan:
-        st.session_state["proposed_plan"] = plan
 
-if "proposed_plan" in st.session_state:
-    st.subheader("3. Proposed weekly plan")
-    st.markdown(st.session_state["proposed_plan"])
-    st.warning("Human approval required: saving changes a file. Review the plan before approving.")
-    approved = st.checkbox("I reviewed this plan and approve saving it.")
-    if st.button("Save approved plan", disabled=not approved):
-        result = save_weekly_plan(st.session_state["proposed_plan"])
-        st.success(f"Plan saved to {result['saved_to']}")
+        if plan:
+            st.divider()
+            st.subheader("Human approval required")
+            approved = st.checkbox("I approve saving this weekly study plan.")
 
-if "agent_logs" in st.session_state:
-    st.subheader("4. Agent step log")
-    st.json(st.session_state["agent_logs"])
+            if st.button("Save approved plan"):
+                if approved:
+                    result = save_weekly_plan(plan)
+                    st.success(f"Plan saved: {result['saved_to']}")
+                else:
+                    st.warning("Please approve the plan before saving.")
+
+    except Exception as e:
+        st.error(f"Agent error: {e}")
