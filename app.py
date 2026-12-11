@@ -22,7 +22,7 @@ st.caption("An AI agent that creates a practical weekly study plan.")
 
 # Gemini configuration
 api_key = st.secrets.get("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY", ""))
-model = st.secrets.get("GEMINI_MODEL", "gemini-2.5-flash")
+model = st.secrets.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 if not api_key:
     st.error("Gemini API key is missing. Add GEMINI_API_KEY in Streamlit Secrets.")
