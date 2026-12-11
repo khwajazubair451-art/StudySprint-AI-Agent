@@ -1,0 +1,5 @@
+task,course,due_date,estimated_hours,priority
+CNN Ship Classification,Artificial Intelligence,2026-12-15,5,High
+Regression and Classification Notebook,Machine Learning,2026-12-17,4,Medium
+AI Agent Assignment,Python,2026-12-19,6,High
+Database Practice,Database Systems,2026-12-21,3,Low
